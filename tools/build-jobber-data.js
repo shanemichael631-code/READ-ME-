@@ -405,15 +405,24 @@ if (DATA_END >= ASOF) {
 //  - Options sent as separate quotes to one customer within OPTION_DAYS are alternatives: they count
 //    once, won if any option was approved, and worth the largest option while still open.
 //  - A customer who booked an install or upgrade within BOUGHT_DAYS of the quote bought, even when the
-//    quote itself was never converted in Jobber (it then drops off the open-quote call list).
-const OPTION_DAYS = 3, BOUGHT_DAYS = 60;
+//    quote itself was never converted in Jobber (it then drops off the open-quote call list). So did one
+//    whose install was already booked and still to do when the quote went out, for about the same amount.
+//  - A quote the customer approved is won even if it was archived afterwards (but not within the hour).
+//  - A quote that lost to a newer quote the same customer then accepted was replaced, not lost.
+//  - Jobber keeps only the latest send. A quote re-sent more than RESEND_DAYS after it was made (the office
+//    re-sends old quotes in batches) is dated the day it was made, or the day it was first opened.
+const OPTION_DAYS = 3, BOUGHT_DAYS = 60, RESEND_DAYS = 3;
 const quoteRecs = quotesAll.map((q) => {
   const st = q.s;
-  const status = st === "approved" || st === "converted" ? "won" : st === "archived" ? "lost" : st === "awaiting_response" || st === "changes_requested" ? "open" : null;
+  let status = st === "approved" || st === "converted" ? "won" : st === "archived" ? "lost" : st === "awaiting_response" || st === "changes_requested" ? "open" : null;
   if (!status || !q.sent) return null;
+  // Approved, then archived later (job made by hand). Archived within the hour is an undo, not a sale.
+  if (status === "lost" && q.appr && Date.parse(q.u) - Date.parse(q.appr) > 3600e3) status = "won";
+  let sentAt = q.view && q.view < q.sent ? q.view : q.sent;
+  if (q.c && q.c < sentAt && daysBetween(etDate(q.c), etDate(sentAt)) > RESEND_DAYS) sentAt = q.c;
   return {
     n: q.n, cid: q.cid, cn: q.cn, title: String(q.t || "Quote").trim(), amount: Math.round(Number(q.v) || 0),
-    sentDate: etDate(q.sent), status,
+    sentDate: etDate(sentAt), status,
     decidedDate: status === "won" ? etDate(q.appr || q.u) : status === "lost" ? etDate(q.u) : null,
     viewedDate: etDate(q.view),
   };
@@ -426,6 +435,7 @@ quoteRecs.forEach((q) => {
 });
 const salesByClient = new Map();
 jobs.filter((j) => (j.bucket === "New install" || j.bucket === "Upgrade") && j.cid && j.created && j.created <= DATA_END).forEach((j) => {
+  // created on or before DATA_END; "completed" may be later or empty (still to do)
   if (!salesByClient.has(j.cid)) salesByClient.set(j.cid, []);
   salesByClient.get(j.cid).push(j);
 });
@@ -453,14 +463,25 @@ opps.filter((x) => x.o.status === "won").forEach((x) => {
   const j = salesFor(x.cid).find((s) => !usedSales.has(s.id) && s.created >= x.o.sentDate && s.created <= addDays(x.o.decidedDate, 3));
   if (j) usedSales.add(j.id);
 });
+const closestOf = (g, total) => g.slice().sort((a, b) => Math.abs(a.amount - total) - Math.abs(b.amount - total))[0];
+const sameAmount = (g, total) => Math.abs(closestOf(g, total).amount - total) <= Math.max(50, 0.1 * total);
 opps.filter((x) => x.o.status !== "won").sort((a, b) => (a.o.sentDate < b.o.sentDate ? 1 : -1)).forEach((x) => {
   const o = x.o;
-  const sale = salesFor(x.cid).filter((j) => !usedSales.has(j.id) && j.created >= o.sentDate && daysBetween(o.sentDate, j.created) <= BOUGHT_DAYS)
+  const free = salesFor(x.cid).filter((j) => !usedSales.has(j.id));
+  const after = free.filter((j) => j.created >= o.sentDate && daysBetween(o.sentDate, j.created) <= BOUGHT_DAYS)
     .sort((a, b) => (a.created < b.created ? -1 : 1))[0];
+  // An install booked before the quote and still to do when it went out: the quote is paperwork for it.
+  const before = !after && free.filter((j) => j.created < o.sentDate && (!j.completed || j.completed >= o.sentDate) && sameAmount(x.g, j.total))
+    .sort((a, b) => Math.abs(closestOf(x.g, a.total).amount - a.total) - Math.abs(closestOf(x.g, b.total).amount - b.total))[0];
+  const sale = after || before;
   if (!sale) return;
   usedSales.add(sale.id);
-  const closest = x.g.slice().sort((a, b) => Math.abs(a.amount - sale.total) - Math.abs(b.amount - sale.total))[0];
-  Object.assign(o, { status: "won", decidedDate: sale.created, amount: closest.amount, boughtJob: sale.n, wasStatus: o.status });
+  Object.assign(o, { status: "won", decidedDate: after ? sale.created : o.sentDate, amount: closestOf(x.g, sale.total).amount, boughtJob: sale.n, wasStatus: o.status });
+});
+// A lost quote followed by a newer quote the same customer accepted (within BOUGHT_DAYS) was replaced.
+opps.filter((x) => x.o.status === "lost" && x.cid).forEach((x) => {
+  const next = opps.find((y) => y !== x && y.cid === x.cid && y.o.status === "won" && y.o.sentDate > x.o.sentDate && daysBetween(x.o.sentDate, y.o.sentDate) <= BOUGHT_DAYS);
+  if (next) Object.assign(x.o, { status: "replaced", replacedBy: next.o.id });
 });
 const quotes = opps.map((x) => x.o);
 
@@ -548,7 +569,7 @@ const company = {
     revenue: "Revenue = the total of jobs completed that week in Jobber (job totals include sales tax). Parts pickups at the counter are left out.",
     booked: "Counted by the day the job was booked in Jobber, done or not. Test and internal jobs are left out.",
     systems: "Systems on new installs booked that week (whole-house filter, softener, RO, UV). Bypasses, faucets, salt and upgrades don't count.",
-    closeRate: "Quotes come from Jobber. Options sent as separate quotes within " + OPTION_DAYS + " days count as one. Won = approved or converted, or the customer booked an install or upgrade within " + BOUGHT_DAYS + " days of the quote; lost = archived.",
+    closeRate: "Quotes come from Jobber. Options sent as separate quotes within " + OPTION_DAYS + " days count as one. Won = approved or converted, or the customer booked an install or upgrade within " + BOUGHT_DAYS + " days of the quote (or already had it booked for about the same amount); lost = archived. A quote replaced by a newer one the customer accepted isn't counted as lost. Jobber only keeps the latest send, so a quote re-sent in a later batch counts from the day it was made.",
     unpaid30: "Open balances on Jobber invoices 30 to 365 days old." + (staleInvoices.length
       ? " Left out: " + staleInvoices.length + " balances more than a year old (" + "$" + staleTotal.toLocaleString("en-US") + ", oldest from " + staleInvoices.map((x) => x.issued).sort()[0].slice(0, 4) + "). Write them off or close them in Jobber so they stop showing as owed."
       : ""),

@@ -1585,7 +1585,7 @@
         ]));
         body += h3("Last 8 weeks") + metricChart(m, "closeRate", rate);
         body += h3("Won last week") + (cur.quotesWonList.length ? quoteRows(cur.quotesWonList.slice().sort(byDesc(function (q) { return q.amount; })), { dateLabel: "Won", dateFn: function (q) { return weekday(q.decidedDate) + " " + shortDate(q.decidedDate); } }) : '<p class="empty">None.</p>');
-        body += h3("Sent last week") + quoteRows(cur.quotesSentList.slice().sort(byDesc(function (q) { return q.amount; })), { dateLabel: "Status", dateFn: function (q) { return q.status === "won" ? "Won" : q.status === "lost" ? "Lost" : "Open"; } });
+        body += h3("Sent last week") + quoteRows(cur.quotesSentList.slice().sort(byDesc(function (q) { return q.amount; })), { dateLabel: "Status", dateFn: function (q) { return q.status === "won" ? "Won" : q.status === "lost" ? "Lost" : q.status === "replaced" ? "Re-quoted" : "Open"; } });
         body += '<p class="note">' + (byDec
           ? "Close rate = quotes won ÷ quotes decided (won or archived) over the " + CONFIG.closeRateWeeks + " weeks ending that week, so one slow week doesn't read as 0%. It's left blank when fewer than " + CONFIG.minDecided + " were decided."
           : "Close rate = quotes won that week ÷ new quotes sent that week. Most quotes won in a week were sent in earlier weeks.") + "</p>";
