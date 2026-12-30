@@ -109,31 +109,38 @@ function shortName(full) {
   }).join(" ");
 }
 
+const cents = (v) => Math.round((Number(v) || 0) * 100);
+const sumDollars = (list) => list.reduce((n, j) => n + cents(j.total), 0) / 100; // exact to the cent
+
 // ---------- test / internal jobs ----------
-const INTERNAL_CLIENTS = [/zztest/i, /^test\b/i, /^shane novak$/i, /^brad novak$/i];
+const INTERNAL_CLIENTS = [/zztest/i, /^test\b/i, /^shane novak$/i, /^brad novak$/i, /^jobber account holder$/i]; // the last is Jobber's own account record: $0 placeholder jobs
 function isTest(j) {
   const t = j.t || "", cn = (j.cn || "").trim();
-  if (/\btest\b/i.test(t.replace(/water\s*test/ig, "")) || /drop\s*off/i.test(t)) return "title"; // "WATER TEST" is real work
+  const noMoney = !(Number(j.v) > 0); // "SALT DROP OFF", "DROP OFF CANISTER" and a paid job for a client named Alex are real sales
+  if (/\btest\b/i.test(t.replace(/water\s*test/ig, ""))) return "title"; // "WATER TEST" is real work
+  if (/drop\s*off/i.test(t) && noMoney) return "title";
   if (INTERNAL_CLIENTS.some((re) => re.test(cn))) return "internal client";
-  if (/^alex$/i.test(cn)) return "Alex test client";
+  if (/^alex$/i.test(cn) && noMoney) return "Alex test client";
   return null;
 }
 
 // ---------- job title codes ----------
 const FC_TOKEN = /(^|[^A-Z])FC([^A-Z]|$)/;
 function isInstall(T) {
-  if (/CONSULT|SERVICE/.test(T) || /^WHF BYPASS\b/.test(T)) return false;
-  if (/^WHF\b/.test(T)) return true;
-  return /^ADD SOFTY|^ADD RO\b|WHF & SOFTY & RO|SOFTY BOTH SALTS/.test(T);
+  if (/CONSULT|SERVICE/.test(T) || /^(ADD )?(WHF|SOFTY|SOFTENER) (BYPASS|BP)\b/.test(T)) return false; // "ADD WHF BP & PR" = bypass work
+  if (/^(ADD |OUTSIDE MOUNT )?WHF\b/.test(T)) return true; // "WHF ...", "ADD WHF & BYPASS", "OUTSIDE MOUNT WHF SOFTENER"
+  // "SOFTENER SODIUM CHLORIDE" is a sale; "SOFTENER HEAD O RING REPLACEMENT" is a repair.
+  if (/^SOFTENER\b/.test(T)) return !/REPLACE|REPAIR|O ?-?RING|\bHEAD\b|REPROGRAM|REINSTALL|UNINSTALL|INSPECT|CHECK|BOTTLE SWAP|SALT D\/O|NO WATER|BYPASS|MOVE|CLEAN/.test(T);
+  return /(^|& )ADD (SOFTY|SOFTENER|RO|UV)\b|WHF & SOFTY & RO|SOFTY BOTH SALTS/.test(T); // also "FC & ADD SOFTENER ..."
 }
-const SERVICE = /SOFTY SERVICE|CHECK SOFTY|CHECK SYSTEM|CHECK WHF|CHECK GAUGE|INSPECT|GAUGE|BOTTLE SWAP|\bPR\b|PRESSURE REGULATOR|WHF BYPASS|CONSULT|RO SERVICE|WHF SERVICE|PR SERVICE|SALT D\/O|REINSTALL|UNINSTALL|REPROGRAM|REPLACE|NO WATER|PRESSURE PROBLEM/;
+const SERVICE = /LOW (WATER )?PRESSURE|\b(RE)?MOVE\b|REMOUNT|\bREDO\b|SOFTY SERVICE|CHECK SOFTY|CHECK SYSTEM|CHECK WHF|CHECK GAUGE|INSPECT|GAUGE|BOTTLE SWAP|\bPR\b|PRESSURE REGULATOR|(WHF|SOFTY|SOFTENER) BYPASS|CONSULT|RO SERVICE|WHF SERVICE|PR SERVICE|SALT D\/O|REINSTALL|UNINSTALL|REPROGRAM|REPLACE|NO WATER|PRESSURE PROBLEM/;
 function bucketOf(title) {
   const T = (title || "").toUpperCase().replace(/\s+/g, " ").trim();
   if (/LEAK|CANITER|SALT BUCKET OVERFLOW/.test(T)) return "Leak"; // incl. "PUP CANISTER LEAK" (office handles it)
   if (/\bF?PUP\b/.test(T)) return "Parts pickup"; // PUP / FPUP = customer parts pickup
   if (/UPGRADE/.test(T)) return "Upgrade";
   if (isInstall(T)) return "New install";
-  if (/^(CTS )?FC\b|^ROCH\b/.test(T)) return "Filter change"; // FC, FC OL#, CTS FC, ROCH FC, FC SALT D/O
+  if (/^(CTS )?FC\b|^ROCH\b|^FILTER CHANGE\b/.test(T)) return "Filter change"; // FC, FC OL#, CTS FC, ROCH FC, FC SALT D/O
   if (SERVICE.test(T)) return "Service/other"; // an "& FC" on these counts as a bundled FC
   if (FC_TOKEN.test(T)) return "Filter change";
   return "Other";
@@ -144,13 +151,23 @@ function bundledFC(title, bucket) {
 }
 function systemsOf(title) { // only meaningful for new installs
   const T = (title || "").toUpperCase();
-  const noBypass = T.replace(/WHF BYPASS/g, "");
+  // On "ADD RO ... & WHF PR" the WHF part is only a regulator or bypass at the filter, not a new filter.
+  const noBypass = T.replace(/^ADD (SOFTY|SOFTENER|RO|UV)\b.*/.test(T) ? /WHF (BYPASS|BP|PR)\b/g : /WHF (BYPASS|BP)\b/g, "");
+  const newOnly = T.replace(/\b(TO|WITH|ON) (THE )?(CURRENT|EXISTING) (SOFTY|SOFTENER)\b/g, ""); // "ADD WHF TO CURRENT SOFTY"
   return {
     WHF: /\bWHF\b/.test(noBypass) ? 1 : 0,
-    Softener: /SOFTENER|SOFTY/.test(T) ? 1 : 0,
+    Softener: /SOFTENER|SOFTY/.test(newOnly) ? 1 : 0,
     RO: /(^|[^A-Z])RO([^A-Z]|$)/.test(T) ? 1 : 0,
     UV: /\bUV\b/.test(T) ? 1 : 0,
   };
+}
+
+// Systems sold on a booked job: a new install's systems, plus anything added on an upgrade
+// ("UPGRADE WHF 3W & ADD SOFTENER" sells a softener).
+function systemsBooked(j) {
+  if (j.bucket === "New install") return systemsOf(j.title);
+  const add = j.bucket === "Upgrade" && /& (ADD (SOFTY|SOFTENER|RO|UV)\b.*)$/.exec((j.title || "").toUpperCase());
+  return add ? systemsOf(add[1]) : { WHF: 0, Softener: 0, RO: 0, UV: 0 };
 }
 
 // ---------- leak causes (from the visit notes, then the title) ----------
@@ -182,14 +199,19 @@ function weekIndex(date) {
 // ---------- jobs ----------
 const dropped = [];
 const jobs = [];
+// Old records closed out in a clean-up (booked over a year before they were marked complete, $0) are
+// paperwork, not that week's work: they'd pad "jobs done" without any revenue.
+function isOldCloseout(j) {
+  return j.d && j.c && !(Number(j.v) > 0) && daysBetween(etDate(j.c), etDate(j.d)) > 365;
+}
 jobsAll.rows.forEach((j) => {
-  const why = isTest(j);
+  const why = isTest(j) || (isOldCloseout(j) ? "old job closed out" : null);
   if (why) { dropped.push({ n: j.n, t: j.t, cn: j.cn, why }); return; }
   const bucket = bucketOf(j.t);
   jobs.push({
     id: j.id, n: j.n, title: j.t, bucket,
-    created: etDate(j.c), completed: etDate(j.d),
-    total: Math.round(Number(j.v) || 0),
+    created: etDate(j.c), completed: etDate(j.d), createdAt: j.c || null, completedAt: j.d || null,
+    total: cents(j.v) / 100, // keep cents: rounding each job up to the dollar overstated weekly revenue by $20-60
     cid: j.cid, customer: shortName(j.cn),
   });
 });
@@ -263,48 +285,73 @@ const leakJobs = jobs.filter((j) => j.bucket === "Leak" && weekIndex(j.created) 
 const priorByClient = new Map();
 done.forEach((j) => { if (!priorByClient.has(j.cid)) priorByClient.set(j.cid, []); priorByClient.get(j.cid).push(j); });
 const callbacks = [];
-leakJobs.forEach((lj) => {
+// The visit before a leak call is the latest field-tech job finished before the call was booked (by
+// time of day, not just date). A repeat leak after a leak call that was itself a callback is the same
+// problem coming back: it's traced to that first job ("LEAK ON NEW INSTALL" twice is still the install).
+const ts = (s) => Date.parse(s);
+leakJobs.slice().sort((a, b) => ts(a.createdAt) - ts(b.createdAt)).forEach((lj) => {
   lj.cause = causeOf(lj.title, notesOf(lj.id));
   const prior = (priorByClient.get(lj.cid) || [])
-    .filter((p) => p.id !== lj.id && p.completed <= lj.created && daysBetween(p.completed, lj.created) <= CALLBACK_WINDOW_DAYS)
-    .sort((a, b) => (a.completed < b.completed ? 1 : -1))[0];
+    .filter((p) => p.id !== lj.id && p.completedAt && ts(p.completedAt) <= ts(lj.createdAt) && daysBetween(p.completed, lj.created) <= CALLBACK_WINDOW_DAYS &&
+      p.techId !== "unassigned" && p.techId !== "office")
+    .sort((a, b) => ts(b.completedAt) - ts(a.completedAt))[0];
   lj.prior = prior || null;
-  if (prior && prior.techId !== "unassigned" && prior.techId !== "office") {
-    callbacks.push({
-      date: lj.created, techId: prior.techId, customer: lj.customer, issue: lj.cause,
-      jobNumber: lj.n, after: prior.bucket.toLowerCase() + " on " + prior.completed + " (job #" + prior.n + ")",
-    });
-  }
+  if (!prior) return;
+  const root = prior.bucket === "Leak" && prior.callbackRoot ? prior.callbackRoot : prior;
+  lj.callbackRoot = root;
+  const cb = {
+    date: lj.created, techId: root.techId, customer: lj.customer, issue: lj.cause,
+    jobNumber: lj.n, after: (root !== prior ? "repeat leak; first after " : "") + root.bucket.toLowerCase() + " on " + root.completed + " (job #" + root.n + ")", afterBucket: root.bucket,
+  };
+  if (root !== prior) cb.repeat = true;
+  callbacks.push(cb);
 });
 callbacks.sort((a, b) => (a.date < b.date ? -1 : 1));
+
+// ---------- holidays (so a short week reads as a holiday, not a slump) ----------
+function nthWeekday(y, m, wd, n) { // n-th weekday (0 = Monday) of month m (1-12); n = -1 for the last
+  if (n > 0) { const first = y + "-" + String(m).padStart(2, "0") + "-01"; return addDays(first, ((wd - dow(first) + 7) % 7) + 7 * (n - 1)); }
+  const last = addDays((m === 12 ? y + 1 : y) + "-" + String(m === 12 ? 1 : m + 1).padStart(2, "0") + "-01", -1);
+  return addDays(last, -((dow(last) - wd + 7) % 7));
+}
+function holidayIn(ws) {
+  const we = addDays(ws, 6), names = [];
+  [+ws.slice(0, 4), +we.slice(0, 4)].filter((y, i, a) => a.indexOf(y) === i).forEach((y) => {
+    [["New Year's", y + "-01-01"], ["Memorial Day", nthWeekday(y, 5, 0, -1)], ["July 4th", y + "-07-04"], ["Labor Day", nthWeekday(y, 9, 0, 1)],
+      ["Thanksgiving", nthWeekday(y, 11, 3, 4)], ["Christmas", y + "-12-25"]].forEach(([n, d]) => { if (d >= ws && d <= we) names.push(n); });
+  });
+  return names.join(" & ") || null;
+}
 
 // ---------- weeks ----------
 const weeks = weekStarts.map((ws, i) => {
   const wDone = inWindowDone.filter((j) => weekIndex(j.completed) === i);
   const booked = jobs.filter((j) => weekIndex(j.created) === i);
   const daily = [0, 0, 0, 0, 0, 0, 0];
-  wDone.forEach((j) => { daily[dow(j.completed)] += j.total; });
+  wDone.forEach((j) => { daily[dow(j.completed)] += cents(j.total); });
   const byTech = new Map();
   wDone.forEach((j) => {
     const s = byTech.get(j.techId) || { techId: j.techId, jobs: 0, revenue: 0, addOns: 0, dates: new Set() };
-    s.jobs += 1; s.revenue += j.total; s.dates.add(j.completed);
+    s.jobs += 1; s.revenue += cents(j.total); s.dates.add(j.completed);
     if (j.bucket === "New install" || j.bucket === "Upgrade") s.addOns += 1;
     byTech.set(j.techId, s);
   });
   const bookedBy = {};
   booked.forEach((j) => { bookedBy[j.bucket] = (bookedBy[j.bucket] || 0) + 1; });
   const sys = { WHF: 0, Softener: 0, RO: 0, UV: 0 };
-  booked.filter((j) => j.bucket === "New install").forEach((j) => { const s = systemsOf(j.title); Object.keys(sys).forEach((k) => { sys[k] += s[k]; }); });
+  booked.forEach((j) => { const s = systemsBooked(j); Object.keys(sys).forEach((k) => { sys[k] += s[k]; }); });
   Object.keys(sys).forEach((k) => { if (!sys[k]) delete sys[k]; });
   const leaks = booked.filter((j) => j.bucket === "Leak");
   const causes = {};
   leaks.forEach((j) => { causes[j.cause] = (causes[j.cause] || 0) + 1; });
+  const holiday = holidayIn(ws);
   return {
     weekStart: ws,
-    revenue: wDone.reduce((s, j) => s + j.total, 0),
+    ...(holiday ? { holiday } : {}),
+    revenue: sumDollars(wDone),
     jobsCompleted: wDone.length,
-    dailyRevenue: daily,
-    techStats: [...byTech.values()].map(({ dates, ...s }) => Object.assign(s, { days: dates.size })), // days = days with a completed job
+    dailyRevenue: daily.map((c) => c / 100),
+    techStats: [...byTech.values()].map(({ dates, ...s }) => Object.assign(s, { revenue: s.revenue / 100, days: dates.size })), // days = days with a completed job
     metrics: {
       booked: booked.length,
       systems: Object.values(sys).reduce((a, b) => a + b, 0),
@@ -321,10 +368,9 @@ function spanStats(from, to) {
   const inSpan = (d) => !!d && d >= from && d <= to;
   const wDone = done.filter((j) => inSpan(j.completed));
   const booked = jobs.filter((j) => inSpan(j.created));
-  const systems = booked.filter((j) => j.bucket === "New install")
-    .reduce((n, j) => { const x = systemsOf(j.title); return n + x.WHF + x.Softener + x.RO + x.UV; }, 0);
+  const systems = booked.reduce((n, j) => { const x = systemsBooked(j); return n + x.WHF + x.Softener + x.RO + x.UV; }, 0);
   return {
-    revenue: wDone.reduce((n, j) => n + j.total, 0),
+    revenue: sumDollars(wDone),
     jobs: wDone.length,
     booked: booked.length,
     systems,
@@ -343,29 +389,113 @@ if (DATA_END >= ASOF) {
   const byTech = new Map();
   wDone.forEach((j) => {
     const t = byTech.get(j.techId) || { techId: j.techId, jobs: 0, revenue: 0 };
-    t.jobs += 1; t.revenue += j.total;
+    t.jobs += 1; t.revenue += cents(j.total);
     byTech.set(j.techId, t);
   });
   weekToDate = {
     start: ASOF, through: DATA_END, days,
     now: spanStats(ASOF, DATA_END), lastWeek: prior[0], avg4,
-    techs: [...byTech.values()].sort((a, b) => b.revenue - a.revenue),
-    daily: Array.from({ length: days }, (_, i) => wDone.filter((j) => j.completed === addDays(ASOF, i)).reduce((n, j) => n + j.total, 0)),
+    techs: [...byTech.values()].map((t) => Object.assign(t, { revenue: t.revenue / 100 })).sort((a, b) => b.revenue - a.revenue),
+    daily: Array.from({ length: days }, (_, i) => wDone.filter((j) => j.completed === addDays(ASOF, i)).reduce((n, j) => n + cents(j.total), 0) / 100),
   };
 }
 
 // ---------- quotes ----------
-const quotes = quotesAll.map((q) => {
+// The report counts sales opportunities, not quote records:
+//  - Options sent as separate quotes to one customer within OPTION_DAYS are alternatives: they count
+//    once, won if any option was approved, and worth the largest option while still open.
+//  - A customer who booked an install or upgrade within BOUGHT_DAYS of the quote bought, even when the
+//    quote itself was never converted in Jobber (it then drops off the open-quote call list).
+const OPTION_DAYS = 3, BOUGHT_DAYS = 60;
+const quoteRecs = quotesAll.map((q) => {
   const st = q.s;
   const status = st === "approved" || st === "converted" ? "won" : st === "archived" ? "lost" : st === "awaiting_response" || st === "changes_requested" ? "open" : null;
   if (!status || !q.sent) return null;
   return {
-    id: "Q" + q.n, customer: shortName(q.cn), service: String(q.t || "Quote").trim(), amount: Math.round(Number(q.v) || 0),
-    techId: null, sentDate: etDate(q.sent), status,
+    n: q.n, cid: q.cid, cn: q.cn, title: String(q.t || "Quote").trim(), amount: Math.round(Number(q.v) || 0),
+    sentDate: etDate(q.sent), status,
     decidedDate: status === "won" ? etDate(q.appr || q.u) : status === "lost" ? etDate(q.u) : null,
     viewedDate: etDate(q.view),
   };
-}).filter(Boolean).filter((q) => q.sentDate <= DATA_END).sort((a, b) => (a.sentDate < b.sentDate ? -1 : 1));
+}).filter(Boolean).filter((q) => q.sentDate <= DATA_END).sort((a, b) => (a.sentDate < b.sentDate ? -1 : a.sentDate > b.sentDate ? 1 : a.n - b.n));
+const oppGroups = [], lastGroup = new Map();
+quoteRecs.forEach((q) => {
+  const g = q.cid && lastGroup.get(q.cid);
+  if (g && daysBetween(g[0].sentDate, q.sentDate) <= OPTION_DAYS) g.push(q);
+  else { const ng = [q]; oppGroups.push(ng); if (q.cid) lastGroup.set(q.cid, ng); }
+});
+const salesByClient = new Map();
+jobs.filter((j) => (j.bucket === "New install" || j.bucket === "Upgrade") && j.cid && j.created && j.created <= DATA_END).forEach((j) => {
+  if (!salesByClient.has(j.cid)) salesByClient.set(j.cid, []);
+  salesByClient.get(j.cid).push(j);
+});
+const minOf = (a) => a.slice().sort()[0], maxOf = (a) => a.slice().sort().pop();
+const opps = oppGroups.map((g) => {
+  const won = g.filter((q) => q.status === "won"), open = g.filter((q) => q.status === "open");
+  const top = g.slice().sort((a, b) => b.amount - a.amount)[0];
+  const o = {
+    id: "Q" + g[0].n, customer: shortName(g[0].cn), service: top.title + (g.length > 1 ? " · " + g.length + " options" : ""),
+    amount: won.length ? won.reduce((n, q) => n + q.amount, 0) : top.amount,
+    techId: null, sentDate: g[0].sentDate,
+    status: won.length ? "won" : open.length ? "open" : "lost",
+    decidedDate: won.length ? minOf(won.map((q) => q.decidedDate)) : open.length ? null : maxOf(g.map((q) => q.decidedDate)),
+    viewedDate: g.map((q) => q.viewedDate).filter(Boolean).sort()[0] || null,
+  };
+  if (g.length > 1) o.options = g.length;
+  return { o, g, cid: g[0].cid };
+});
+// Each booked install/upgrade explains at most one quote. Jobs that came from a quote Jobber already
+// counts as won are taken first; then the latest quote before a booking gets it (a re-quote, not the
+// original it replaced).
+const usedSales = new Set();
+const salesFor = (cid) => (cid && salesByClient.get(cid)) || [];
+opps.filter((x) => x.o.status === "won").forEach((x) => {
+  const j = salesFor(x.cid).find((s) => !usedSales.has(s.id) && s.created >= x.o.sentDate && s.created <= addDays(x.o.decidedDate, 3));
+  if (j) usedSales.add(j.id);
+});
+opps.filter((x) => x.o.status !== "won").sort((a, b) => (a.o.sentDate < b.o.sentDate ? 1 : -1)).forEach((x) => {
+  const o = x.o;
+  const sale = salesFor(x.cid).filter((j) => !usedSales.has(j.id) && j.created >= o.sentDate && daysBetween(o.sentDate, j.created) <= BOUGHT_DAYS)
+    .sort((a, b) => (a.created < b.created ? -1 : 1))[0];
+  if (!sale) return;
+  usedSales.add(sale.id);
+  const closest = x.g.slice().sort((a, b) => Math.abs(a.amount - sale.total) - Math.abs(b.amount - sale.total))[0];
+  Object.assign(o, { status: "won", decidedDate: sale.created, amount: closest.amount, boughtJob: sale.n, wasStatus: o.status });
+});
+const quotes = opps.map((x) => x.o);
+
+// Numbers behind the quote-handling steps (last 6 months of decided opportunities).
+// Only quotes sent since the job data starts can be checked for a booked install, and a decision made
+// after the report's last day doesn't count yet.
+const jobDataFrom = jobs.map((j) => j.completed).filter(Boolean).sort()[0] || DATA_END;
+const qFrom = [addDays(DATA_END, -182), jobDataFrom, quoteRecs.length ? quoteRecs[0].sentDate : DATA_END].sort().pop();
+const decidedQ = quotes.filter((q) => q.sentDate >= qFrom && q.decidedDate && q.decidedDate <= DATA_END);
+const rateOf = (list) => (list.length ? list.filter((q) => q.status === "won").length / list.length : null);
+const pctS = (x) => Math.round(x * 100) + "%";
+const opened = decidedQ.filter((q) => q.viewedDate), unopened = decidedQ.filter((q) => !q.viewedDate);
+const optionSets = decidedQ.filter((q) => q.options), singles = decidedQ.filter((q) => !q.options);
+const wonQ = decidedQ.filter((q) => q.status === "won");
+const lateWins = wonQ.filter((q) => daysBetween(q.sentDate, q.decidedDate) > 14);
+const recentLost = quotes.filter((q) => q.status === "lost" && q.decidedDate >= addDays(DATA_END, -90) && q.decidedDate <= DATA_END);
+const lostDays = recentLost.map((q) => daysBetween(q.sentDate, q.decidedDate)).sort((a, b) => a - b);
+const medianLost = lostDays.length ? lostDays[Math.floor(lostDays.length / 2)] : null;
+const quoteStats = {
+  decided: decidedQ.length, opened: opened.length, unopened: unopened.length, openedRate: rateOf(opened), unopenedRate: rateOf(unopened),
+  optionSets: optionSets.length, optionWon: optionSets.filter((q) => q.status === "won").length, singleRate: rateOf(singles),
+  wins: wonQ.length, lateWins: lateWins.length, recentLost: recentLost.length, medianLostDays: medianLost,
+  bought: quotes.filter((q) => q.boughtJob && q.decidedDate <= DATA_END).length, from: qFrom,
+};
+const followupSteps = [];
+if (medianLost !== null && recentLost.length >= 5 && medianLost < 30)
+  followupSteps.push("Leave a quote open for 30 days unless the customer says no. Lost quotes in the last 90 days were archived after a median of " + medianLost + " days" +
+    (lateWins.length ? ", but " + lateWins.length + " of your " + wonQ.length + " wins since " + ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"][+qFrom.slice(5, 7) - 1] + " " + +qFrom.slice(8) + " came more than 2 weeks after the quote went out." : "."));
+if (quoteStats.openedRate !== null && quoteStats.unopenedRate !== null && unopened.length >= 5 && quoteStats.openedRate - quoteStats.unopenedRate >= 0.1)
+  followupSteps.push("Every morning, call anyone who hasn't opened their quote after 2 days: the text or email didn't reach them. Never-opened quotes closed " + pctS(quoteStats.unopenedRate) + " of the time vs " + pctS(quoteStats.openedRate) + " for opened ones.");
+if (optionSets.length >= 4 && quoteStats.singleRate !== null && quoteStats.optionWon / optionSets.length < quoteStats.singleRate)
+  followupSteps.push("Send choices as one quote with optional line items, not a separate quote per option. " + quoteStats.optionWon + " of " + optionSets.length + " option sets sent as separate quotes were won, vs " + pctS(quoteStats.singleRate) + " of single quotes.");
+if (quoteStats.bought >= 2)
+  followupSteps.push("When a quoted customer books by phone, convert their quote in Jobber instead of starting a new job. " + quoteStats.bought + " quotes stayed open or archived even though the customer booked the install.");
+followupSteps.push("When you archive a quote, note why (price, timing, went elsewhere, no answer). Fix the top reason each month.");
 
 // ---------- invoices (only ones that could be open at a week's end) ----------
 // Balances more than a year old are old-system leftovers or write-offs, not this week's calls:
@@ -398,6 +528,7 @@ const company = {
   sourceName: "Jobber",
   revenueBasis: "completed",
   quoteTracking: "viewed",
+  closeRateBasis: "decided", // won ÷ (won + lost) over the last 4 weeks, by decision date
   callbackCostEstimate: avgFc,
   avgAddOnValue: 0,
   scorecard: ["revenue", "jobs", "avgTicket", "closeRate", "booked", "unpaid30", "callbacks", "systems"],
@@ -408,23 +539,28 @@ const company = {
     redoVisit: "free return visit", callback: "callback",
     callbackLeakDetail: "{n} within " + CALLBACK_WINDOW_DAYS + " days of our own visit × ~{cost} each. Each free trip back takes a paid route slot.",
     callbackCostNote: "A callback here is a leak call booked within " + CALLBACK_WINDOW_DAYS + " days of a completed Nova visit at the same customer, credited to the tech who did that visit. Each free trip back is valued at {cost}, your average filter-change ticket: the paid stop that slot could have been.",
-    checklistTitle: "Add a leak check to every filter change",
+    checklistTitle: "Add a leak check to every install and upgrade",
+    checklistAfter: "an install or upgrade",
+    savingsPhrase: "in free return trips you stop making", savingsShort: "in return trips avoided", savedWord: "avoided",
+    followupTitle: "Work the quotes the automatic texts miss",
   },
   notes: {
     revenue: "Revenue = the total of jobs completed that week in Jobber (job totals include sales tax). Parts pickups at the counter are left out.",
     booked: "Counted by the day the job was booked in Jobber, done or not. Test and internal jobs are left out.",
     systems: "Systems on new installs booked that week (whole-house filter, softener, RO, UV). Bypasses, faucets, salt and upgrades don't count.",
-    closeRate: "Quotes come from Jobber. Won = approved or converted to a job; lost = archived.",
+    closeRate: "Quotes come from Jobber. Options sent as separate quotes within " + OPTION_DAYS + " days count as one. Won = approved or converted, or the customer booked an install or upgrade within " + BOUGHT_DAYS + " days of the quote; lost = archived.",
     unpaid30: "Open balances on Jobber invoices 30 to 365 days old." + (staleInvoices.length
       ? " Left out: " + staleInvoices.length + " balances more than a year old (" + "$" + staleTotal.toLocaleString("en-US") + ", oldest from " + staleInvoices.map((x) => x.issued).sort()[0].slice(0, 4) + "). Write them off or close them in Jobber so they stop showing as owed."
       : ""),
   },
   playbook: {
+    followupSteps,
+    checklistFrom: ["New install", "Upgrade"],
     checklistSteps: [
-      "Before leaving every filter change: clean and lube each O-ring, seat it, and tighten each canister the way the housing maker specifies.",
-      "Turn the water back on, wait 2 minutes, and wipe every canister and the head with a dry paper towel. Take a photo in Jobber.",
-      "Tag every leak call with its cause (canister, O-ring, salt overflow, gauge, regulator) so this report can trace it.",
-      "Go over the week's callbacks at the Monday huddle, 5 minutes, no blame.",
+      "Before leaving every install or upgrade: pressurize, wait 5 minutes, and dry-check every fitting, canister, the bypass and the softener head with a paper towel. Take a photo in Jobber.",
+      "Lube and seat each O-ring and tighten each canister the way the housing maker specifies. The lead installer signs off in Jobber before the job can close.",
+      "Text the customer the next day to ask about drips, so a small leak is a quick stop instead of a callback.",
+      "Tag every leak call with its cause (canister, O-ring, salt overflow, gauge, regulator) and go over the week's callbacks at the Monday huddle.",
     ],
     coachSteps: [
       "Pull {first}'s callback list and look for a pattern: canisters, O-rings, or one kind of system.",
@@ -462,10 +598,11 @@ fs.writeFileSync(OUT, body);
 // ---------- report to the console ----------
 const W = (i) => weeks[i];
 console.log("files:", jobsAll.files.length, "job files,", visitsAll.files.length, "visit files,", invAll.files.length, "invoice files,", techRows.length, "tech-job rows for", FIELD.size - 1, "techs");
-console.log("jobs:", jobs.length, "real,", dropped.length, "dropped as test/internal; completed in window:", inWindowDone.length, "; techs:", techs.map((t) => t.name + " (" + t.role + ")").join(", "));
+console.log("jobs:", jobs.length, "real,", dropped.length, "dropped (" + dropped.filter((d) => d.why === "old job closed out").length + " old jobs closed out, the rest test/internal); completed in window:", inWindowDone.length, "; techs:", techs.map((t) => t.name + " (" + t.role + ")").join(", "));
 console.log("unassigned completed jobs in window:", inWindowDone.filter((j) => j.techId === "unassigned").length, "; office:", inWindowDone.filter((j) => j.techId === "office").length, "; office staff:", [...OFFICE].join(", "));
 console.log("leak calls in window:", leakJobs.length, "; traced callbacks:", callbacks.length, "; avg FC ticket:", avgFc);
-console.log("quotes:", quotes.length, "(open", quotes.filter((q) => q.status === "open").length + ")", "; invoices kept:", invoices.length, "(unpaid now", invoices.filter((x) => !x.paidDate).length + ")", "; left out as over a year old:", staleInvoices.length, "$" + staleTotal);
+console.log("quote stats:", JSON.stringify(quoteStats), "\nfollow-up steps:\n  " + followupSteps.join("\n  "));
+console.log("quotes:", quoteRecs.length, "records ->", quotes.length, "opportunities (open", quotes.filter((q) => q.status === "open").length + ", won via a booked job", quoteStats.bought + ")", "; invoices kept:", invoices.length, "(unpaid now", invoices.filter((x) => !x.paidDate).length + ")", "; left out as over a year old:", staleInvoices.length, "$" + staleTotal);
 if (weekToDate) console.log("this week so far:", weekToDate.start, "to", weekToDate.through, JSON.stringify(weekToDate.now), "| same days last week:", JSON.stringify(weekToDate.lastWeek), "| 4-wk avg:", JSON.stringify(weekToDate.avg4));
 weeks.forEach((w) => console.log(" ", w.weekStart, "rev", w.revenue, "jobs", w.jobsCompleted, "booked", w.metrics.booked, "systems", w.metrics.systems, "leaks", w.metrics.leakCalls, "FCs", w.metrics.fcsBooked, JSON.stringify(w.breakdown.booked)));
 if (CHECK) {

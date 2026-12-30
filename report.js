@@ -35,6 +35,11 @@
     collectRate: 0.6, // assume a focused call push collects 60% of 30+ day AR
     recoverShare: 0.33, // "Changes" section: assume you win back a third of a close-rate drop
     checklistCut: 0.3, // "Changes" section: a job checklist prevents ~30% of callbacks
+    minCollections: 1000, // "Changes" section: no collections card for less than this 30+ days late
+    closeRateWeeks: 4, // close rate by decision date (company.closeRateBasis "decided"): this many weeks
+    minDecided: 5, // ...and at least this many decided quotes, or it's too few to call
+    closeRateSlide: 0.03, // a close-rate drop bigger than this (vs the 4-week average) is called a slide
+    closeRateSlideDecided: 0.08, // ...on the "decided" basis, whose 4-week window has ~20-40 quotes: smaller moves are noise
   };
 
   var DAY_NAMES = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
@@ -104,6 +109,7 @@
   function feat(c, name) { return !c.features || c.features[name] !== false; }
   function termOf(c, key, fallback) { return (c.labels && c.labels[key]) || fallback; }
   function fill(tpl, vars) { return tpl.replace(/\{(\w+)\}/g, function (_, k) { return vars[k] !== undefined ? vars[k] : "{" + k + "}"; }); }
+  function slide(c) { return c.closeRateBasis === "decided" ? CONFIG.closeRateSlideDecided : CONFIG.closeRateSlide; }
   function viewedMode(c) { return c.quoteTracking === "viewed"; } // quotes carry "opened by customer", not "followed up"
   function fieldTechs(list) { return list.filter(function (t) { return t.field !== false; }); }
   function val(o, k) { return o[k] === undefined ? null : o[k]; }
@@ -161,6 +167,12 @@
 
     var sent = c.quotes.filter(function (q) { return inRange(q.sentDate, start, end); });
     var won = c.quotes.filter(function (q) { return q.status === "won" && inRange(q.decidedDate, start, end); });
+    // "decided" basis: won ÷ (won + lost) for quotes decided over the last few weeks. A week's own
+    // won ÷ sent swings to 0% whenever a few decisions land in another week.
+    var byDecision = c.closeRateBasis === "decided";
+    var crFrom = byDecision ? addDays(start, -7 * (CONFIG.closeRateWeeks - 1)) : start;
+    var decided = byDecision ? c.quotes.filter(function (q) { return (q.status === "won" || q.status === "lost") && inRange(q.decidedDate, crFrom, end); }) : [];
+    var decidedWon = decided.filter(function (q) { return q.status === "won"; }).length;
 
     var openInvoices = c.invoices.filter(function (inv) {
       return inv.issuedDate <= end && (!inv.paidDate || inv.paidDate > end);
@@ -201,8 +213,14 @@
       quotesWonList: won,
       quotesSentValue: sum(sent, function (q) { return q.amount; }),
       quotesWonValue: sum(won, function (q) { return q.amount; }),
-      // won this week ÷ sent this week; null when nothing was sent, capped at 100%
-      closeRate: sent.length ? Math.min(1, won.length / sent.length) : null,
+      // won this week ÷ sent this week; null when nothing was sent, capped at 100%.
+      // "decided" basis: won ÷ decided over the trailing weeks; null when too few were decided.
+      closeRate: byDecision ? (decided.length >= CONFIG.minDecided ? decidedWon / decided.length : null)
+        : sent.length ? Math.min(1, won.length / sent.length) : null,
+      closeRateBasis: byDecision ? "decided" : "sent",
+      closeRateFrom: crFrom,
+      quotesDecided: decided.length,
+      quotesDecidedWon: decidedWon,
       openInvoices: openInvoices,
       unpaid30List: unpaid30,
       unpaid30: sum(unpaid30, function (x) { return x.amount; }),
@@ -214,6 +232,7 @@
       dailyRevenue: w.dailyRevenue,
       techs: techs,
       breakdown: w.breakdown || {},
+      holiday: w.holiday || null,
     };
     // Company-specific weekly counts (e.g. jobs booked, systems sold) ride along as-is.
     Object.keys(w.metrics || {}).forEach(function (k) { out[k] = w.metrics[k]; });
@@ -470,7 +489,7 @@
         kind: "unpaid",
         title: "Invoices unpaid " + CONFIG.unpaidDays + "+ days",
         amount: arList === cur.unpaid30List ? cur.unpaid30 : sum(ar, function (x) { return x.amount; }),
-        detail: plural(ar.length, "invoice") + ". Oldest is " + ar[0].daysOutstanding + " days.",
+        detail: plural(ar.length, "invoice") + ". Oldest is " + ar[0].daysOutstanding + " days." + (arList === cur.unpaid30List ? "" : " Counted as of " + weekday(asOf) + " " + shortDate(asOf) + ", so it leaves out anything paid since the week ended."),
         rows: ar.slice(0, 3).map(function (x) { return [x.customer, x.description + " · " + x.daysOutstanding + " days", money(x.amount)]; }),
         more: ar.length - 3,
         list: ar,
@@ -527,7 +546,8 @@
     var cur = weeks[weeks.length - 1];
     var base = weeks.slice(-5, -1);
     var team = teamAverages(cur);
-    var avgClose = mean(base.map(function (w) { return w.closeRate; }).filter(function (v) { return v !== null; }));
+    var knownClose = base.map(function (w) { return w.closeRate; }).filter(function (v) { return v !== null; });
+    var avgClose = knownClose.length ? mean(knownClose) : null; // null = too few decided quotes to know
     var out = [];
 
     var q = find(leakModel.items, function (x) { return x.kind === "quotes"; });
@@ -541,13 +561,13 @@
       byCust.sort(byDesc(function (x) { return x.amount; }));
       var top = byCust.slice(0, 3);
       var others = byCust.length - 1;
-      var expected = q.amount * avgClose;
+      var expected = avgClose === null ? 0 : q.amount * avgClose;
       out.push({
         kind: "quotes",
         value: expected,
         title: "Call " + top[0].customer + (others ? " and " + plural(others, "other") : "") + " about " + money(q.amount) + " in open quotes.",
         detail: "Start with the biggest: " + listNames(top.map(function (x) { return x.customer + " (" + (x.count > 1 ? x.count + " quotes, " : "") + money(x.amount) + ")"; })) + ". All more than " + CONFIG.staleQuoteDays + " days old " + (viewedMode(c) ? "with no decision yet." : "with no follow-up."),
-        impact: "At your normal " + pct(avgClose) + " close rate, that's about " + approx(expected) + " in booked work.",
+        impact: avgClose === null ? "Too few quotes were decided lately to estimate how many of these will close." : "At your normal " + pct(avgClose) + " close rate, that's about " + approx(expected) + " in booked work.",
         open: "leak:quotes",
       });
     }
@@ -685,17 +705,19 @@
 
     // 1. Quote follow-up on autopilot
     var drop = !cr || cr.value === null || cr.avg4 === null ? 0 : cr.avg4 - cr.value;
-    if (drop > 0.03 || stale) {
+    if (drop > slide(c) || stale) {
       var weeklySent = mean(last4.map(function (w) { return w.quotesSentValue; }));
-      var yearly = drop > 0.03 ? weeklySent * drop * 52 * CONFIG.recoverShare : 0;
-      var oneTime = stale ? stale.amount * (cr && cr.avg4 || 0) : 0;
+      var yearly = drop > slide(c) ? weeklySent * drop * 52 * CONFIG.recoverShare : 0;
+      var oneTime = stale && cr && cr.avg4 !== null ? stale.amount * cr.avg4 : 0;
+      var pb = c.playbook || {};
       out.push({
         key: "followup",
-        title: "Put quote follow-up on autopilot",
-        evidence: drop > 0.03
+        type: "revenue",
+        title: termOf(c, "followupTitle", "Put quote follow-up on autopilot"),
+        evidence: drop > slide(c)
           ? "Close rate slid from a " + pct(cr.avg4) + " average to " + pct(cr.value) + " while you were quoting about " + approx(weeklySent) + " a week. " + (stale ? plural(stale.list.length, "quote") + " (" + money(stale.amount) + ") " + (viewedMode(c) ? "are still waiting on a decision." : "have had no follow-up at all.") : "")
           : plural(stale.list.length, "quote") + " (" + money(stale.amount) + ") are more than " + CONFIG.staleQuoteDays + " days old with no " + (viewedMode(c) ? "decision yet." : "follow-up."),
-        steps: [
+        steps: pb.followupSteps && pb.followupSteps.length ? pb.followupSteps : [
           "Turn on automatic quote follow-ups in your field-service software: a text on day 2 and again on day 10.",
           "Make one person own the list. They call every open quote on day 5, biggest first.",
           "On day 14, mark each quote won or lost and note why. Fix the top lost reason each month.",
@@ -706,13 +728,14 @@
         oneTime: oneTime,
         impactText: yearly
           ? "Winning back a third of the drop is worth about " + approx(yearly) + "/yr."
-          : "Working today's list is worth about " + approx(oneTime) + " in booked jobs.",
+          : oneTime ? "Working today's list is worth about " + approx(oneTime) + " in booked jobs."
+          : plural(stale.list.length, "quote") + " worth " + money(stale.amount) + (stale.list.length === 1 ? " is" : " are") + " waiting. Too few were decided lately to estimate how many will close.",
         open: "metric:closeRate",
       });
     }
 
     // 2. Collections: deposits + card on file + reminders
-    if (cur.unpaid30 > 0) {
+    if (cur.unpaid30 >= CONFIG.minCollections) {
       var big = cur.unpaid30List.filter(function (x) { return x.amount >= 2000; });
       var pm = find(cur.unpaid30List, function (x) { return /property/i.test(x.description); });
       var over60 = cur.unpaid30List.filter(function (x) { return x.daysOutstanding >= 60; });
@@ -720,6 +743,7 @@
       var prev = model.prev.unpaid30;
       out.push({
         key: "collections",
+        type: "cash",
         title: big.length ? "Take deposits and card-on-file on big jobs" : "Automate invoice reminders",
         evidence: money(cur.unpaid30) + " is " + CONFIG.unpaidDays + "+ days late" + (prev ? " (" + vsWeekAgo(cur.unpaid30, prev, money) + ")" : "") + "." +
           (big.length ? " " + plural(big.length, "invoice") + " over $2,000 make up " + money(bigAmt) + " of it." : ""),
@@ -748,21 +772,30 @@
     // 3. Callbacks: coaching (if one tech stands out) or a job checklist
     var weeklyCb = mean(last4.map(function (w) { return w.callbacks; })); // = the Callbacks tile's 4-wk avg
     var yearlyCbCost = weeklyCb * c.callbackCostEstimate * 52;
+    // A checklist aimed at one kind of job (company.playbook.checklistFrom) only saves the callbacks
+    // that follow that kind of job.
+    var ckFrom = c.playbook && c.playbook.checklistFrom;
+    var cb4 = [].concat.apply([], last4.map(function (w) { return w.callbackList; }));
+    var ckList = ckFrom ? cb4.filter(function (x) { return ckFrom.indexOf(x.afterBucket) >= 0; }) : cb4;
+    var ckYearly = ckList.length / last4.length * c.callbackCostEstimate * 52;
     var cbt = callbackTech(weeks, team);
-    if (cbt || weeklyCb >= 2) {
+    if (cbt || (ckFrom ? ckList.length >= last4.length : weeklyCb >= 2)) {
       var plans = cbt ? sum(cbt.tech.callbackList, function (x) { return x.recurringPlanValue || 0; }) : 0;
-      var save = cbt ? techCallbackSavings(c, weeks, cbt.tech.id) : yearlyCbCost * CONFIG.checklistCut;
+      var save = cbt ? techCallbackSavings(c, weeks, cbt.tech.id) : ckYearly * CONFIG.checklistCut;
       // Capping stops only makes sense when the tech runs more of them than their peers.
       var cbPeer = cbt ? peerAvg(team, cbt.tech) || team : null;
       var cbLabel = cbt ? (peerAvg(team, cbt.tech) ? peerLabel(cbt.tech) : "team average") : "";
       var heavy = cbt && cbt.tech.jobs > cbPeer.jobs;
       out.push({
         key: "callbacks",
+        type: "savings",
         title: cbt ? "Coach " + cbt.tech.name + (heavy ? " and cap daily stops" : " on callbacks") : termOf(c, "checklistTitle", "Add a 2-minute closeout checklist to every job"),
         evidence: cbt
           ? firstName(cbt.tech.name) + " had " + (cbt.tech.callbacks === cbt.teamTotal ? "all " + cbt.tech.callbacks : cbt.tech.callbacks + " of " + cbt.teamTotal) + " callbacks last week (" + vsMonthAgo(cbt.tech.callbacks, cbt.monthAgo) + ")" +
             (heavy ? " while running " + cbt.tech.jobs + " stops vs. " + withArticle(cbLabel) + " of " + Math.round(cbPeer.jobs) + "." : " on " + cbt.tech.jobs + " stops vs. " + withArticle(cbLabel) + " of " + Math.round(cbPeer.jobs) + ", so it isn't from rushing.")
-          : "You averaged " + weeklyCb.toFixed(1) + " callbacks a week over the 4 weeks before last, about " + approx(yearlyCbCost) + "/yr in unpaid " + termOf(c, "redoVisit", "redo visit") + "s.",
+          : ckFrom
+            ? ckList.length + " of the " + cb4.length + " callbacks in the 4 weeks before last came after " + termOf(c, "checklistAfter", "this kind of job") + ", about " + approx(ckYearly) + "/yr in " + termOf(c, "redoVisit", "redo visit") + "s."
+            : "You averaged " + weeklyCb.toFixed(1) + " callbacks a week over the 4 weeks before last, about " + approx(yearlyCbCost) + "/yr in unpaid " + termOf(c, "redoVisit", "redo visit") + "s.",
         steps: (cbt ? (c.playbook && c.playbook.coachSteps) || [
           "Visit the callback homes and log the real cause: missed area, wrong ID, or product.",
           "Ride the route for a full day against a written service checklist.",
@@ -778,7 +811,7 @@
         setup: cbt ? "Half a day" : "1 hour",
         yearly: save,
         oneTime: 0,
-        impactText: (cbt ? "Halving " + firstName(cbt.tech.name) + "'s callbacks saves about " : "Saves about ") + approx(save) + "/yr in " + termOf(c, "redoVisit", "redo visit") + "s" + (plans ? " and protects " + approx(plans) + "/yr in recurring plans." : "."),
+        impactText: (cbt ? "Halving " + firstName(cbt.tech.name) + "'s callbacks saves about " : ckFrom ? "Preventing " + pct(CONFIG.checklistCut) + " of those saves about " : "Saves about ") + approx(save) + "/yr in " + termOf(c, "redoVisit", "redo visit") + "s" + (plans ? " and protects " + approx(plans) + "/yr in recurring plans." : "."),
         open: cbt ? "tech:" + cbt.tech.id : "metric:callbacks",
       });
     }
@@ -789,6 +822,7 @@
       var yr = f.gap * 0.2 * 52; // close a fifth of the gap, sustained for a year
       out.push({
         key: "ramp",
+        type: "revenue",
         title: "Give " + f.tech.name + " a 90-day ramp plan",
         evidence: firstName(f.tech.name) + " (" + f.tech.role.replace(/\s*\(.*\)/, "").toLowerCase() + ") did " + money(f.tech.revenue) + " last week vs. " + withArticle(peerLabel(f.tech)) + " of " + money(f.peer.revenue) + ".",
         steps: [
@@ -811,6 +845,7 @@
       var yrA = ag.weekly * 52;
       out.push({
         key: "addons",
+        type: "revenue",
         title: "Give every tech the same add-on menu",
         evidence: firstName(ag.best.name) + " adds something to " + pct(ag.best.addOnRate) + " of jobs; the rest of the team averages " + pct(ag.restRate) + ".",
         steps: [
@@ -857,6 +892,8 @@
     return {
       items: picked,
       yearlyTotal: sum(picked, function (x) { return x.yearly; }),
+      yearlyRevenue: sum(picked, function (x) { return x.type === "savings" ? 0 : x.yearly; }),
+      yearlySavings: sum(picked, function (x) { return x.type === "savings" ? x.yearly : 0; }),
       oneTimeTotal: sum(picked, function (x) { return x.oneTime; }),
     };
   }
@@ -870,9 +907,9 @@
       var tj = sum(w.techStats, function (t) { return t.jobs; });
       var dr = sum(w.dailyRevenue);
       checks += 3;
-      if (tr !== w.revenue) problems.push(w.weekStart + ": tech revenue " + tr + " ≠ company " + w.revenue);
+      if (Math.abs(tr - w.revenue) > 0.005 * w.techStats.length + 0.001) problems.push(w.weekStart + ": tech revenue " + tr + " ≠ company " + w.revenue);
       if (tj !== w.jobsCompleted) problems.push(w.weekStart + ": tech jobs " + tj + " ≠ company " + w.jobsCompleted);
-      if (dr !== w.revenue) problems.push(w.weekStart + ": daily revenue " + dr + " ≠ company " + w.revenue);
+      if (Math.abs(dr - w.revenue) > 0.005 * 7 + 0.001) problems.push(w.weekStart + ": daily revenue " + dr + " ≠ company " + w.revenue);
     });
     return { checks: checks, problems: problems, ok: problems.length === 0 };
   }
@@ -940,9 +977,10 @@
       var isRecord = cur.revenue === Math.max.apply(null, m.weeks.map(function (w) { return w.revenue; }));
 
       var vsAvg = change(cur.revenue, avg4);
+      var when = cur.holiday ? cur.holiday + " week" : "Last week";
       var open = m.company.revenueBasis === "completed"
-        ? "Last week your team finished " + money(cur.revenue) + " of work on " + cur.jobs + " jobs"
-        : "Last week you billed " + money(cur.revenue) + " on " + cur.jobs + " jobs";
+        ? (cur.holiday ? "It was " + when + ": your team finished " : "Last week your team finished ") + money(cur.revenue) + " of work on " + cur.jobs + " jobs"
+        : (cur.holiday ? "It was " + when + ": you billed " : "Last week you billed ") + money(cur.revenue) + " on " + cur.jobs + " jobs";
       if (isRecord) open += ", your best week in " + m.weeks.length + " weeks";
       if (isRecord && vsAvg > 0.05) open += ", " + pct(vsAvg) + " above your 4-week average.";
       else if (Math.abs(revChg) < 0.02) open += ", about even with the week before.";
@@ -968,11 +1006,11 @@
         if (viewedMode(m.company)) {
           var unopened = q.list.filter(function (x) { return !x.viewedDate; }).length;
           s.push("The leak is open quotes: " + plural(q.list.length, "quote") + " worth " + money(q.amount) + (q.list.length === 1 ? " is" : " are") + " more than " + CONFIG.staleQuoteDays + " days old with no decision" +
-            (unopened ? ", and " + (unopened === q.list.length ? (unopened === 1 ? "the customer hasn't opened it" : "none have been opened") : unopened + " were never opened") : "") + ".");
-          if (cr && cr.vsAvg !== null && cr.vsAvg < -0.03) s.push("Close rate slid to " + pct(cr.value) + " from a " + pct(cr.avg4) + " average while those sit.");
+            (unopened ? ", and " + (unopened === q.list.length ? (unopened === 1 ? "the customer hasn't opened it" : "none have been opened") : unopened + (unopened === 1 ? " was" : " were") + " never opened") : "") + ".");
+          if (cr && cr.vsAvg !== null && cr.vsAvg < -slide(m.company)) s.push("Close rate slid to " + pct(cr.value) + " from a " + pct(cr.avg4) + " average while those sit.");
         } else {
           s.push("The leak is follow-up: " + plural(q.list.length, "quote") + " worth " + money(q.amount) + (q.list.length === 1 ? " is" : " are") + " sitting with no follow-up call.");
-          if (cr && cr.vsAvg !== null && cr.vsAvg < -0.03) s.push("That's likely part of why your close rate slid to " + pct(cr.value) + " from a " + pct(cr.avg4) + " average: quotes go out, but nobody chases them.");
+          if (cr && cr.vsAvg !== null && cr.vsAvg < -slide(m.company)) s.push("That's likely part of why your close rate slid to " + pct(cr.value) + " from a " + pct(cr.avg4) + " average: quotes go out, but nobody chases them.");
         }
       } else if (lead === "unpaid") {
         var u = leakOf("unpaid");
@@ -1116,7 +1154,7 @@
     var texts = vals.map(function (v, i) {
       var x = padL + slot * i + slot / 2;
       var yy = padT + plotH - Math.max(v > 0 ? 2 : 0, top ? (v / top) * plotH : 0);
-      return (i === hi && o.showValue !== false ? '<text class="val" x="' + x + '" y="' + ((ya !== null && Math.abs(yy - ya) < 14 ? Math.min(yy, ya) : yy) - 7) + '" text-anchor="middle">' + esc(o.short ? o.short(v) : o.fmt(v)) + "</text>" : "") +
+      return (i === hi && o.showValue !== false ? '<text class="val" x="' + x + '" y="' + ((ya !== null && Math.abs(yy - ya) < 14 ? Math.min(yy, ya) : yy) - 7) + '" text-anchor="middle">' + esc(o.valueText ? o.valueText(i) : o.short ? o.short(v) : o.fmt(v)) + "</text>" : "") +
         '<text class="xl' + (i === hi ? " xl-hi" : "") + '" x="' + x + '" y="' + (H - 7) + '" text-anchor="middle">' + esc(o.labels[i]) + "</text>";
     }).join("");
     var avgLine = ya !== null ? '<line class="avg" x1="' + padL + '" x2="' + (W - padR) + '" y1="' + ya + '" y2="' + ya + '"></line>' : "";
@@ -1305,7 +1343,9 @@
         '<span class="fn-bar"><i style="width:' + Math.max(4, (s.value / fmax) * 100).toFixed(1) + '%"></i></span>' +
         '<span class="fn-l">' + s.label + '</span><span class="fn-v">' + s.value + (s.sub ? '<small>' + s.sub + "</small>" : "") + "</span></button>";
     }).join("") + "</div>";
-    var rateLine = '<p class="fn-rate">Close rate <b>' + rate(m.cur.closeRate) + "</b> · " + p.won + " won, " + p.sent + " new quotes sent last week</p>";
+    var rateLine = '<p class="fn-rate">Close rate <b>' + rate(m.cur.closeRate) + "</b> · " + (m.cur.closeRateBasis === "decided"
+      ? m.cur.quotesDecidedWon + " won of " + m.cur.quotesDecided + " decided in the last " + CONFIG.closeRateWeeks + " weeks · " + p.won + " won, " + p.sent + " sent last week"
+      : p.won + " won, " + p.sent + " new quotes sent last week") + "</p>";
     var b = '<div class="buckets">' + p.buckets.map(function (bk) {
       return '<button type="button" class="bucket is-link tone-' + bk.tone + '"' + openAttr("pipeline:" + bk.key) + ">" +
         '<span class="bk-l">' + bk.label + '</span><span class="bk-v">' + money(bk.amount) + '</span><span class="bk-s">' + plural(bk.count, "quote") + "</span></button>";
@@ -1381,7 +1421,8 @@
     var what = ch.items.length === 1 ? "this change" : "these " + ch.items.length + " changes";
     var head = '<div class="ch-summary"><p>If ' + esc(m.company.name) + " makes " + what + ", " +
       (ch.yearlyTotal
-        ? "the numbers point to about <b>" + approx(ch.yearlyTotal) + " a year</b> in extra profit and revenue" + (ch.oneTimeTotal ? ", plus <b>" + approx(ch.oneTimeTotal) + "</b> in cash and jobs already sitting on the table." : ".")
+        ? "the numbers point to " + [ch.yearlyRevenue ? "about <b>" + approx(ch.yearlyRevenue) + " a year</b> in extra revenue" : "", ch.yearlySavings ? "about <b>" + approx(ch.yearlySavings) + " a year</b> " + termOf(m.company, "savingsPhrase", "in costs you stop paying") : ""].filter(Boolean).join(" and ") +
+          (ch.oneTimeTotal ? ", plus <b>" + approx(ch.oneTimeTotal) + "</b> in cash and jobs already sitting on the table." : ".")
         : ch.oneTimeTotal ? "there's about <b>" + approx(ch.oneTimeTotal) + "</b> in cash and jobs sitting on the table right now." : "it keeps the business running the way it is now.") +
       "</p></div>";
     var cards = ch.items.map(function (x, i) {
@@ -1438,11 +1479,13 @@
   function metricChart(m, key, fmt, short) {
     var raw = m.weeks.map(function (w) { return w[key]; });
     var series = raw.map(function (v) { return v === null ? 0 : v; });
-    var avg = mean(raw.filter(function (v) { return v !== null; }));
+    var known = raw.filter(function (v) { return v !== null; });
+    var avg = known.length ? mean(known) : undefined;
     var avgFmt = (short || fmt) === String ? function (v) { return (Math.round(v * 10) / 10).toString(); } : (short || fmt);
     return barChart({
       title: (scoreTile(m, key) ? scoreTile(m, key).label : key) + ", last 8 weeks", values: series, labels: weekLabels(m), fmt: fmt, short: short || fmt,
-      avg: avg, avgLabel: "8-wk avg " + avgFmt(avg),
+      avg: avg, avgLabel: avg === undefined ? "" : "8-wk avg " + avgFmt(avg),
+      valueText: function (i) { return raw[i] === null ? "–" : (short || fmt)(raw[i]); },
       openFor: function (i) { return "week:" + i; },
       labelFor: function (i) { return "Week of " + shortDate(m.weeks[i].start) + ": " + (raw[i] === null ? "–" : fmt(raw[i])); },
     });
@@ -1531,15 +1574,21 @@
         body += h3("By tech") + hbars(techRows(m, function (x) { return x.avgTicket; }, function (x) { return money(x.avgTicket); }, function (x) { return pct(x.addOnRate) + " " + termOf(m.company, "addOnRate", "of jobs had an add-on"); }),
           { note: "Average ticket = revenue ÷ jobs completed." });
       } else if (key === "closeRate") {
-        body += statGrid([
-          { label: "Quotes sent", value: String(cur.quotesSent), sub: money(cur.quotesSentValue) },
-          { label: "Quotes won", value: String(cur.quotesWon), sub: money(cur.quotesWonValue) },
+        var byDec = cur.closeRateBasis === "decided";
+        body += statGrid((byDec ? [
+          { label: "Close rate", value: rate(cur.closeRate), sub: cur.quotesDecidedWon + " won of " + cur.quotesDecided + " decided, " + shortDate(cur.closeRateFrom) + "–" + shortDate(cur.end) },
+        ] : []).concat([
+          { label: "Quotes sent", value: String(cur.quotesSent), sub: money(cur.quotesSentValue) + (byDec ? " last week" : "") },
+          { label: "Quotes won", value: String(cur.quotesWon), sub: money(cur.quotesWonValue) + (byDec ? " last week" : "") },
+        ]).concat(byDec ? [] : [
           { label: "Won by value", value: cur.quotesSentValue ? pct(cur.quotesWonValue / cur.quotesSentValue) : "–", sub: "$ won ÷ $ sent" },
-        ]);
+        ]));
         body += h3("Last 8 weeks") + metricChart(m, "closeRate", rate);
         body += h3("Won last week") + (cur.quotesWonList.length ? quoteRows(cur.quotesWonList.slice().sort(byDesc(function (q) { return q.amount; })), { dateLabel: "Won", dateFn: function (q) { return weekday(q.decidedDate) + " " + shortDate(q.decidedDate); } }) : '<p class="empty">None.</p>');
         body += h3("Sent last week") + quoteRows(cur.quotesSentList.slice().sort(byDesc(function (q) { return q.amount; })), { dateLabel: "Status", dateFn: function (q) { return q.status === "won" ? "Won" : q.status === "lost" ? "Lost" : "Open"; } });
-        body += '<p class="note">Close rate = quotes won that week ÷ new quotes sent that week. Most quotes won in a week were sent in earlier weeks.</p>';
+        body += '<p class="note">' + (byDec
+          ? "Close rate = quotes won ÷ quotes decided (won or archived) over the " + CONFIG.closeRateWeeks + " weeks ending that week, so one slow week doesn't read as 0%. It's left blank when fewer than " + CONFIG.minDecided + " were decided."
+          : "Close rate = quotes won that week ÷ new quotes sent that week. Most quotes won in a week were sent in earlier weeks.") + "</p>";
       } else if (key === "newLeads") {
         body += h3("Last 8 weeks") + metricChart(m, "newLeads", String);
         body += statGrid([
@@ -1557,6 +1606,11 @@
         body += h3("Last 8 weeks") + metricChart(m, "callbacks", String);
         body += h3("By tech, last week") + hbars(techRows(m, function (x) { return x.callbacks; }, function (x) { return plural(x.callbacks, "callback"); }, function (x) { return money(x.callbacks * m.company.callbackCostEstimate) + " est. cost"; }));
         body += h3("Every callback last week") + (cur.callbackList.length ? callbackRows(m, cur.callbackList) : '<p class="empty">None.</p>');
+        if (m.company.playbook && m.company.playbook.checklistFrom) {
+          var base4 = m.weeks.slice(-5, -1), byPrior = {};
+          base4.forEach(function (w) { w.callbackList.forEach(function (x) { var k = x.afterBucket || "Unknown"; byPrior[k] = (byPrior[k] || 0) + 1; }); });
+          body += h3("4 weeks before last (" + shortDate(base4[0].start) + "–" + shortDate(base4[base4.length - 1].end) + "), by the job before the callback") + breakdownBars(byPrior, "callback");
+        }
         if (cur.breakdown.callbacks) body += h3("Every leak call last week, by cause") + breakdownBars(cur.breakdown.callbacks, "leak call");
         body += '<p class="note">' + esc(m.company.labels && m.company.labels.callbackCostNote
           ? fill(m.company.labels.callbackCostNote, { cost: money(m.company.callbackCostEstimate) })
@@ -1632,7 +1686,7 @@
       var body = statGrid([
         { label: "Revenue", value: money(w.revenue) },
         { label: "Jobs", value: String(w.jobs), sub: money(w.avgTicket) + " avg" },
-        { label: "Close rate", value: rate(w.closeRate), sub: w.quotesWon + " won · " + w.quotesSent + " sent" },
+        { label: "Close rate", value: rate(w.closeRate), sub: w.closeRateBasis === "decided" ? w.quotesDecidedWon + " won of " + w.quotesDecided + " decided (" + CONFIG.closeRateWeeks + " wks)" : w.quotesWon + " won · " + w.quotesSent + " sent" },
         { label: "Callbacks", value: String(w.callbacks) },
       ]);
       body += '<h3 class="sub-h">By day</h3>' + barChart({ title: "Revenue by day", values: w.dailyRevenue, labels: DAY_SHORT, fmt: money, short: moneyShort, highlight: w.dailyRevenue.indexOf(Math.max.apply(null, w.dailyRevenue)), height: 150 });
@@ -1673,10 +1727,12 @@
     },
 
     changes: function (m) {
-      var body = '<div class="sheet-hero"><span class="sh-v pos">' + approx(m.changes.yearlyTotal + m.changes.oneTimeTotal) + '</span><span class="muted">' + approx(m.changes.yearlyTotal) + " a year" + (m.changes.oneTimeTotal ? " + " + approx(m.changes.oneTimeTotal) + " sitting on the table now" : "") + "</span></div>" +
+      var ch = m.changes;
+      var parts = [ch.yearlyRevenue ? approx(ch.yearlyRevenue) + "/yr in revenue" : "", ch.yearlySavings ? approx(ch.yearlySavings) + "/yr " + termOf(m.company, "savingsShort", "in savings") : "", ch.oneTimeTotal ? approx(ch.oneTimeTotal) + " sitting on the table now" : ""].filter(Boolean);
+      var body = '<div class="sheet-hero"><span class="sh-v pos">' + approx(ch.yearlyTotal + ch.oneTimeTotal) + '</span><span class="muted">' + (parts.join(" + ") || "No $ estimate") + "</span></div>" +
         hbars(m.changes.items.map(function (x) {
           return { label: x.title, sub: "Effort: " + x.effort + " · " + x.setup, value: x.yearly + x.oneTime,
-            display: x.yearly ? approx(x.yearly) + "/yr" : x.oneTime ? approx(x.oneTime) + " now" : "No $ estimate", tone: "good", open: x.open };
+            display: x.yearly ? approx(x.yearly) + (x.type === "savings" ? "/yr " + termOf(m.company, "savedWord", "saved") : "/yr") : x.oneTime ? approx(x.oneTime) + " now" : "No $ estimate", tone: "good", open: x.open };
         }));
       return { kicker: "Changes Worth Making", title: "The bigger picture", html: body };
     },
